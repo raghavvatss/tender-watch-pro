@@ -218,3 +218,10 @@ export const alertsAPI = {
 
   matches: (id: string) => api.get(`/alerts/${id}/matches`),
 };
+export const systemAPI = {
+  health: () => api.get("/health"),
+
+  dbTest: () => api.get("/db-test"),
+
+  dbTables: () => api.get("/db-tables"),
+};
