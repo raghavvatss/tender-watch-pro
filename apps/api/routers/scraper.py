@@ -1,13 +1,14 @@
 # routers/scraper.py
 
 import traceback
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database import get_db
 from middleware.auth import get_current_user
 from models.user import User
-from services.scraper_service import CpppScraperService
+from services.scrapers.manager import ScraperManager
 
 
 router = APIRouter()
@@ -24,19 +25,19 @@ SCRAPER_SOURCES = [
         "key": "gem",
         "name": "Government e-Marketplace",
         "status": "planned",
-        "description": "GeM tender/bid scraping module. Needs separate session-aware implementation.",
+        "description": "GeM scraper architecture is ready. Implementation is next.",
     },
     {
         "key": "eprocure",
         "name": "State / eProcure Portals",
         "status": "planned",
-        "description": "Generic eProcurement portal scraping for selected government sites.",
+        "description": "Generic eProcurement/state portal scraping planned.",
     },
     {
         "key": "manual",
         "name": "Manual Tender Entry",
-        "status": "enabled",
-        "description": "Allows adding tenders manually from frontend/admin.",
+        "status": "planned",
+        "description": "Manual tender creation/import planned.",
     },
 ]
 
@@ -56,38 +57,21 @@ async def run_scraper(
     current_user: User = Depends(get_current_user),
 ):
     try:
-        source = source.lower().strip()
+        manager = ScraperManager(db)
+        result = await manager.run(source=source, limit=limit)
 
-        if source == "cppp":
-            scraper = CpppScraperService(db)
-            result = await scraper.scrape_latest_tenders(limit=limit)
+        return {
+            "message": "Scraper completed",
+            "requested_by": current_user.email,
+            "source_key": source,
+            **result,
+        }
 
-            return {
-                "message": "Scraper completed",
-                "requested_by": current_user.email,
-                "source_key": source,
-                **result,
-            }
+    except NotImplementedError as exc:
+        raise HTTPException(status_code=501, detail=str(exc))
 
-        if source == "gem":
-            raise HTTPException(
-                status_code=501,
-                detail="GeM scraper is planned but not implemented yet.",
-            )
-
-        if source == "eprocure":
-            raise HTTPException(
-                status_code=501,
-                detail="Generic eProcure/state portal scraper is planned but not implemented yet.",
-            )
-
-        raise HTTPException(
-            status_code=400,
-            detail=f"Unknown scraper source: {source}",
-        )
-
-    except HTTPException:
-        raise
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     except Exception as exc:
         await db.rollback()
@@ -109,8 +93,8 @@ async def scrape_cppp_latest(
     current_user: User = Depends(get_current_user),
 ):
     try:
-        scraper = CpppScraperService(db)
-        result = await scraper.scrape_latest_tenders(limit=limit)
+        manager = ScraperManager(db)
+        result = await manager.run(source="cppp", limit=limit)
 
         return {
             "message": "CPPP scrape completed",
