@@ -36,8 +36,8 @@ SCRAPER_SOURCES = [
     {
         "key": "manual",
         "name": "Manual Tender Entry",
-        "status": "planned",
-        "description": "Manual tender creation/import planned.",
+        "status": "enabled",
+        "description": "Scrapes relevant bids from Government e-Marketplace using targeted search terms.",
     },
 ]
 
