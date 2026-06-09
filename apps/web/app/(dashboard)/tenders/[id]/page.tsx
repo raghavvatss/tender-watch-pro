@@ -1,5 +1,5 @@
 "use client";
-
+import { getTenderDepartmentLabel } from "@/lib/tenderDisplay";
 import { useEffect, useState } from "react";
 import Link from "next/link";
 import { useParams } from "next/navigation";
@@ -99,7 +99,7 @@ export default function TenderDetailPage() {
             </h1>
 
             <p className="mt-3 text-[#4b5563]">
-              {tender.department || tender.organization || "Unknown Department"} ·{" "}
+              {getTenderDepartmentLabel(tender)} ·{" "}
               {tender.state || tender.location || "India"}
             </p>
           </div>

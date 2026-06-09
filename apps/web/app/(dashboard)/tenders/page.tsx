@@ -364,8 +364,11 @@ function TenderCard({ tender }: { tender: Tender }) {
             </h2>
 
             <p className="mt-2 text-sm font-medium text-[#4b5563]">
-              {tender.department || tender.organization || "Unknown Department"} ·{" "}
-              {tender.state || tender.location || "India"}
+              {tender.department ||
+                  tender.organization ||
+                  sourceLabel(tender.source) ||
+                  "Department not available"}{" "}
+                · {tender.state || tender.location || "India"}
             </p>
 
             {tender.ai_summary && (
@@ -444,4 +447,15 @@ function Badge({
 function formatMoney(value?: number | null) {
   if (!value) return "Budget not available";
   return `₹${Number(value).toLocaleString("en-IN")}`;
+}
+function sourceLabel(source?: string | null) {
+  if (!source) return null;
+
+  const value = source.toLowerCase();
+
+  if (value === "gem") return "Government e-Marketplace";
+  if (value === "cppp") return "Central Public Procurement Portal";
+  if (value === "eprocure") return "State eProcure Portal";
+
+  return source.toUpperCase();
 }

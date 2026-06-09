@@ -1,5 +1,5 @@
 "use client";
-
+import { getTenderDepartmentLabel } from "@/lib/tenderDisplay";
 import Link from "next/link";
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -270,7 +270,7 @@ function ApplicationCard({
             </h2>
 
             <p className="mt-2 text-sm font-medium text-[#4b5563]">
-              {tender.department || tender.organization || "Unknown Department"} ·{" "}
+              {getTenderDepartmentLabel(tender)} ·{" "}
               {tender.state || tender.location || "India"}
             </p>
 

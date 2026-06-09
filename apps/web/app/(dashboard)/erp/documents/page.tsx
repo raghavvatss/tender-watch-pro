@@ -1,5 +1,5 @@
 "use client";
-
+import { getTenderDepartmentLabel } from "@/lib/tenderDisplay"
 import Link from "next/link";
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -61,7 +61,7 @@ export default function DocumentsPage() {
         tenderId: tender.id,
         tenderTitle: tender.title,
         department:
-          tender.department || tender.organization || "Unknown Department",
+          getTenderDepartmentLabel(tender)
         sourceLink: tender.link || null,
         pdfUrl: tender.pdf_url || null,
         status,

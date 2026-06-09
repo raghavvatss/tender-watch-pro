@@ -1,5 +1,5 @@
 "use client";
-
+import { getTenderDepartmentLabel } from "@/lib/tenderDisplay";
 import { useMemo, useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import {
@@ -292,7 +292,7 @@ function TenderRow({ tender, index }: { tender: Tender; index: number }) {
           </h3>
 
           <p className="mt-1 text-sm text-[#374151]">
-            {tender.department || tender.organization || "Unknown Department"} ·{" "}
+            {getTenderDepartmentLabel(tender)} ·{" "}
             {tender.state || tender.location || "India"}
           </p>
 

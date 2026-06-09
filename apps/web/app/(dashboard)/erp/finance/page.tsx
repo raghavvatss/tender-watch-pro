@@ -1,5 +1,5 @@
 "use client";
-
+import { getTenderDepartmentLabel } from "@/lib/tenderDisplay";
 import Link from "next/link";
 import { useMemo } from "react";
 import { useQuery } from "@tanstack/react-query";
@@ -53,7 +53,7 @@ export default function FinancePage() {
       tenderId: tender.id,
       title: tender.title,
       department:
-        tender.department || tender.organization || "Unknown Department",
+        getTenderDepartmentLabel(tender),
       status: tender.user_status || tender.my_status || "new",
       deadline: tender.deadline || "Not available",
       budgetMax: tender.budget_max || null,
