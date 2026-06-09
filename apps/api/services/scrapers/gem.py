@@ -3,6 +3,9 @@
 from datetime import datetime
 from typing import Any
 from urllib.parse import urljoin
+import hashlib
+import json
+import re
 
 import httpx
 from bs4 import BeautifulSoup
@@ -21,17 +24,64 @@ from services.scrapers.base import (
 GEM_ALL_BIDS_URL = "https://bidplus.gem.gov.in/all-bids"
 GEM_ALL_BIDS_DATA_URL = "https://bidplus.gem.gov.in/all-bids-data"
 
+
 DEFAULT_GEM_SEARCH_TERMS = [
-    "manpower",
-    "facility management",
-    "housekeeping",
-    "cleaning",
-    "training",
+    # Manpower / outsourcing
+    "manpower outsourcing",
+    "manpower supply",
+    "staffing services",
+    "human resource outsourcing",
+    "deployment of manpower",
+    "professional manpower",
+    "skilled manpower",
+    "unskilled manpower",
+
+    # Facility management / cleaning
+    "facility management services",
+    "housekeeping services",
+    "cleaning services",
+    "sanitation services",
+    "mechanized cleaning",
+    "operation and maintenance",
+    "horticulture maintenance",
+    "security services",
+
+    # Skill / training / livelihood
     "skill development",
-    "software",
-    "portal",
+    "vocational training",
+    "capacity building",
+    "training program",
+    "livelihood training",
+    "placement linked training",
+    "teacher training",
+    "training partner",
+
+    # IT / software / digital projects
+    "software development",
+    "web portal development",
     "application development",
-    "consultancy",
+    "mobile application development",
+    "IT services",
+    "system integrator",
+    "cloud services",
+    "helpdesk services",
+    "call centre services",
+    "contact center services",
+
+    # Consulting / PMU
+    "consultancy services",
+    "project management unit",
+    "PMU services",
+    "professional services",
+    "monitoring and evaluation",
+    "third party assessment",
+
+    # Healthcare / education support
+    "healthcare manpower",
+    "hospital manpower",
+    "staff nurse",
+    "educational lab",
+    "smart classroom",
 ]
 
 
@@ -50,7 +100,6 @@ class GemScraperService(BaseScraperService):
             bootstrap_html = await self.bootstrap_session(client)
             csrf_token = self.extract_csrf_token(client, bootstrap_html)
 
-            # Try targeted searches first because GeM is search-driven.
             for term in DEFAULT_GEM_SEARCH_TERMS:
                 if len(parsed_tenders) >= limit:
                     break
@@ -67,6 +116,17 @@ class GemScraperService(BaseScraperService):
                         search_term=term,
                     )
 
+                    if not parsed:
+                        preview = clean_text(response.text[:800])
+                        content_type = response.headers.get("content-type", "unknown")
+
+                        errors.append(
+                            f"Search '{term}' returned 0 parsed records. "
+                            f"Status={response.status_code}. "
+                            f"Content-Type={content_type}. "
+                            f"Preview={preview}"
+                        )
+
                     parsed_tenders.extend(parsed)
 
                 except Exception as exc:
@@ -74,10 +134,8 @@ class GemScraperService(BaseScraperService):
                         f"Search '{term}' failed: {type(exc).__name__}: {str(exc)}"
                     )
 
-            # Deduplicate before DB write.
             parsed_tenders = self.dedupe_tenders(parsed_tenders)[:limit]
 
-            # If data endpoint failed fully, try static HTML fallback.
             if not parsed_tenders:
                 try:
                     parsed_tenders = self.parse_homepage_fallback(
@@ -139,7 +197,7 @@ class GemScraperService(BaseScraperService):
             headers=headers,
             timeout=timeout,
             follow_redirects=True,
-            verify=False,  # local-dev workaround for Windows SSL/cert issues
+            verify=False,
         )
 
     async def bootstrap_session(self, client: httpx.AsyncClient) -> str:
@@ -158,7 +216,6 @@ class GemScraperService(BaseScraperService):
         return response.text
 
     def extract_csrf_token(self, client: httpx.AsyncClient, html: str) -> str | None:
-        # GeM commonly exposes CSRF through cookie. This may change.
         csrf_from_cookie = client.cookies.get("csrf_gem_cookie")
 
         if csrf_from_cookie:
@@ -166,14 +223,13 @@ class GemScraperService(BaseScraperService):
 
         soup = BeautifulSoup(html, "lxml")
 
-        # Fallback: inspect common meta/input names.
         meta = soup.find("meta", attrs={"name": "csrf-token"})
         if meta and meta.get("content"):
-            return meta["content"]
+            return str(meta["content"])
 
         input_node = soup.find("input", attrs={"name": "csrf_bd_gem_nk"})
         if input_node and input_node.get("value"):
-            return input_node["value"]
+            return str(input_node["value"])
 
         return None
 
@@ -212,8 +268,6 @@ class GemScraperService(BaseScraperService):
         return response
 
     def build_payload(self, csrf_token: str | None, search_term: str) -> dict[str, Any]:
-        # This mirrors common form-style payloads seen on GeM bid listing.
-        # If GeM changes payload names, this is the first place to update.
         payload: dict[str, Any] = {
             "param[searchBid]": search_term,
             "param[searchType]": "fullText",
@@ -236,14 +290,47 @@ class GemScraperService(BaseScraperService):
     ) -> list[dict[str, Any]]:
         response_text = response_text.strip()
 
-        # Try JSON first.
         try:
-            data = httpx.Response(200, text=response_text).json()
-            return self.parse_json_payload(data, search_term=search_term)
+            data = json.loads(response_text)
+
+            parsed_from_json = self.parse_json_payload(data, search_term=search_term)
+            if parsed_from_json:
+                return parsed_from_json
+
+            # GeM commonly returns a nested stringified JSON object:
+            # {"status":1, "code":200, "message":"Bid result", "response":"{\"docs\":[...]}"}
+            if isinstance(data, dict):
+                nested_response = data.get("response")
+
+                if isinstance(nested_response, str):
+                    try:
+                        nested_data = json.loads(nested_response)
+
+                        parsed_nested = self.parse_json_payload(
+                            nested_data,
+                            search_term=search_term,
+                        )
+
+                        if parsed_nested:
+                            return parsed_nested
+
+                    except Exception:
+                        pass
+
+            html_fragments = self.extract_html_fragments_from_json(data)
+            parsed_from_fragments: list[dict[str, Any]] = []
+
+            for fragment in html_fragments:
+                parsed_from_fragments.extend(
+                    self.parse_html_payload(fragment, search_term=search_term)
+                )
+
+            if parsed_from_fragments:
+                return parsed_from_fragments
+
         except Exception:
             pass
 
-        # Fallback to HTML fragment parsing.
         return self.parse_html_payload(response_text, search_term=search_term)
 
     def parse_json_payload(
@@ -269,10 +356,18 @@ class GemScraperService(BaseScraperService):
         if isinstance(data, list):
             return data
 
+        if isinstance(data, str):
+            try:
+                nested = json.loads(data)
+                return self.extract_records_from_json(nested)
+            except Exception:
+                return []
+
         if not isinstance(data, dict):
             return []
 
         possible_keys = [
+            "docs",
             "data",
             "searchdata",
             "result",
@@ -280,6 +375,7 @@ class GemScraperService(BaseScraperService):
             "bids",
             "bidlists",
             "response",
+            "aaData",
         ]
 
         for key in possible_keys:
@@ -288,24 +384,52 @@ class GemScraperService(BaseScraperService):
             if isinstance(value, list):
                 return value
 
+            if isinstance(value, str):
+                try:
+                    nested = json.loads(value)
+                    nested_records = self.extract_records_from_json(nested)
+
+                    if nested_records:
+                        return nested_records
+
+                except Exception:
+                    continue
+
             if isinstance(value, dict):
                 nested = self.extract_records_from_json(value)
+
                 if nested:
                     return nested
 
-        # Some APIs return {"aaData": [...]}
-        aa_data = data.get("aaData")
-        if isinstance(aa_data, list):
-            return aa_data
-
         return []
+
+    def extract_html_fragments_from_json(self, data: Any) -> list[str]:
+        fragments: list[str] = []
+
+        if isinstance(data, str):
+            if "<" in data and ">" in data:
+                fragments.append(data)
+
+            return fragments
+
+        if isinstance(data, list):
+            for item in data:
+                fragments.extend(self.extract_html_fragments_from_json(item))
+
+            return fragments
+
+        if isinstance(data, dict):
+            for value in data.values():
+                fragments.extend(self.extract_html_fragments_from_json(value))
+
+        return fragments
 
     def normalize_json_record(
         self,
         record: dict[str, Any],
         search_term: str,
     ) -> dict[str, Any] | None:
-        title = first_present(
+        title_raw = first_present(
             record,
             [
                 "title",
@@ -314,13 +438,21 @@ class GemScraperService(BaseScraperService):
                 "BidTitle",
                 "item_title",
                 "item_name",
+                "item_category",
+                "itemCategory",
                 "bid_item",
+                "bidItem",
+                "bid_item_category",
+                "b_category_name",
+                "b_item_title",
+                "b_item_category",
+                "bd_category_name",
                 "name",
                 "description",
             ],
         )
 
-        bid_no = first_present(
+        bid_no_raw = first_present(
             record,
             [
                 "bid_no",
@@ -331,25 +463,34 @@ class GemScraperService(BaseScraperService):
                 "bid_no_text",
                 "ra_no",
                 "id",
+                "b_id",
+                "_id",
             ],
         )
 
-        buyer = first_present(
+        buyer_raw = first_present(
             record,
             [
                 "buyer_name",
                 "b_buyer_name",
+                "b_buyer",
+                "b_buyer_dept",
+                "b_ministry",
+                "b_department",
+                "b_organisation",
+                "b_organization",
                 "department",
                 "department_name",
                 "organisation",
                 "organization",
                 "organisation_name",
+                "organization_name",
                 "ministry",
                 "buyer",
             ],
         )
 
-        location = first_present(
+        location_raw = first_present(
             record,
             [
                 "location",
@@ -357,10 +498,13 @@ class GemScraperService(BaseScraperService):
                 "city",
                 "buyer_state",
                 "delivery_location",
+                "consignee_location",
+                "b_state",
+                "b_city",
             ],
         )
 
-        deadline = first_present(
+        deadline_raw = first_present(
             record,
             [
                 "end_date",
@@ -369,10 +513,12 @@ class GemScraperService(BaseScraperService):
                 "BidEndDate",
                 "bid_end_date_time",
                 "closing_date",
+                "due_date",
+                "final_end_date_sort",
             ],
         )
 
-        publish_date = first_present(
+        publish_raw = first_present(
             record,
             [
                 "start_date",
@@ -380,6 +526,8 @@ class GemScraperService(BaseScraperService):
                 "b_start_date",
                 "BidStartDate",
                 "created_at",
+                "publish_date",
+                "final_start_date_sort",
             ],
         )
 
@@ -391,23 +539,44 @@ class GemScraperService(BaseScraperService):
                 "b_bid_value",
                 "value",
                 "amount",
-                "emd",
+                "estimated_cost",
+                "b_estimated_value",
+                "b_total_value",
             ],
         )
+
+        title = clean_text(stringify_value(title_raw))
+        bid_no = clean_text(stringify_value(bid_no_raw))
+        buyer = clean_text(stringify_value(buyer_raw))
+        location = clean_text(stringify_value(location_raw))
+        deadline_text = clean_text(stringify_value(deadline_raw))
+        publish_text = clean_text(stringify_value(publish_raw))
 
         if not title and bid_no:
             title = f"GeM Bid {bid_no}"
 
-        if not title:
+        if not title or len(title) < 8:
             return None
 
-        title = clip_text(str(title), 500)
-        bid_no = clip_text(str(bid_no), 240) if bid_no else stable_id(title)
+        if is_gem_noise_text(title):
+            return None
 
-        deadline_text = clip_text(str(deadline), 100) if deadline else None
+        bid_number_from_title = extract_bid_number(title)
+
+        if not bid_no:
+            bid_no = bid_number_from_title or stable_id(title)
+
+        # If b_id/id was selected before b_bid_number, keep a stable GeM-style source id.
+        if bid_number_from_title and not bid_no.upper().startswith("GEM/"):
+            bid_no = bid_number_from_title
+
+        title = clip_text(title, 500) or "Untitled GeM Bid"
+        bid_no = clip_text(bid_no, 240)
+
+        deadline_text = clip_text(deadline_text, 100)
         deadline_dt = parse_gem_datetime(deadline_text)
 
-        publish_dt = parse_gem_datetime(str(publish_date)) if publish_date else None
+        publish_dt = parse_gem_datetime(publish_text) if publish_text else None
         budget_max = parse_money(value_raw)
 
         link = self.build_bid_link(record, bid_no)
@@ -415,16 +584,17 @@ class GemScraperService(BaseScraperService):
         description = clean_text(
             " ".join(
                 [
-                    str(title or ""),
-                    str(buyer or ""),
-                    str(search_term or ""),
+                    title or "",
+                    buyer or "",
+                    location or "",
+                    search_term or "",
                 ]
             )
         )
 
         analysis = analyze_tender(
             title=title,
-            department=clip_text(str(buyer), 500) if buyer else None,
+            department=clip_text(buyer, 500) if buyer else None,
             description=description,
             deadline_dt=deadline_dt,
             budget_max=budget_max,
@@ -434,9 +604,9 @@ class GemScraperService(BaseScraperService):
             "source": "gem",
             "source_tender_id": bid_no,
             "title": title,
-            "department": clip_text(str(buyer), 500) if buyer else None,
-            "organization": clip_text(str(buyer), 500) if buyer else None,
-            "location": clip_text(str(location), 255) if location else "India",
+            "department": clip_text(buyer, 500) if buyer else None,
+            "organization": clip_text(buyer, 500) if buyer else None,
+            "location": clip_text(location, 255) if location else "India",
             "state": None,
             "city": None,
             "category": clip_text(analysis["ai_category"], 100),
@@ -471,36 +641,85 @@ class GemScraperService(BaseScraperService):
         soup = BeautifulSoup(html, "lxml")
         parsed: list[dict[str, Any]] = []
 
-        # Common fallback: parse cards/rows/anchors containing GEM bid numbers.
         nodes = soup.find_all(["div", "li", "tr", "article"])
 
         for node in nodes:
             text = clean_text(node.get_text(" "))
 
-            if len(text) < 20 or len(text) > 1200:
+            if len(text) < 30 or len(text) > 1500:
                 continue
 
-            lowered = text.lower()
+            if is_gem_noise_text(text):
+                continue
 
-            if "gem/" not in lowered and "bid" not in lowered:
+            bid_no = extract_bid_number(text)
+
+            # For HTML fallback, require actual GeM bid number.
+            # This prevents navbar/search labels getting saved as tenders.
+            if not bid_no:
                 continue
 
             anchor = node.find("a", href=True)
             link = urljoin(GEM_ALL_BIDS_URL, anchor["href"]) if anchor else GEM_ALL_BIDS_URL
 
-            title = self.guess_title_from_text(text)
+            title = extract_gem_title(text)
 
-            if not title:
+            if not title or is_gem_noise_text(title):
                 continue
 
-            bid_no = extract_bid_number(text) or stable_id(title)
-            deadline_text = extract_deadline_text(text)
+            buyer = extract_labeled_value(
+                text,
+                [
+                    "Department Name",
+                    "Department",
+                    "Organisation Name",
+                    "Organization Name",
+                    "Organisation",
+                    "Organization",
+                    "Ministry",
+                    "Buyer",
+                ],
+            )
+
+            location = extract_labeled_value(
+                text,
+                [
+                    "Location",
+                    "State",
+                    "Delivery Location",
+                    "Consignee Location",
+                ],
+            )
+
+            deadline_text = extract_labeled_value(
+                text,
+                [
+                    "Bid End Date",
+                    "End Date",
+                    "Closing Date",
+                    "Due Date",
+                    "Last Date",
+                ],
+            ) or extract_deadline_text(text)
+
             deadline_dt = parse_gem_datetime(deadline_text)
+
+            description = clean_text(
+                " ".join(
+                    [
+                        title or "",
+                        buyer or "",
+                        location or "",
+                        search_term or "",
+                        text[:500],
+                    ]
+                )
+            )
 
             analysis = analyze_tender(
                 title=title,
-                department=None,
-                description=text,
+                department=buyer,
+                description=description,
                 deadline_dt=deadline_dt,
                 budget_max=None,
             )
@@ -510,9 +729,9 @@ class GemScraperService(BaseScraperService):
                     "source": "gem",
                     "source_tender_id": clip_text(bid_no, 240),
                     "title": clip_text(title, 500),
-                    "department": None,
-                    "organization": None,
-                    "location": "India",
+                    "department": clip_text(buyer, 500) if buyer else None,
+                    "organization": clip_text(buyer, 500) if buyer else None,
+                    "location": clip_text(location, 255) if location else "India",
                     "state": None,
                     "city": None,
                     "category": clip_text(analysis["ai_category"], 100),
@@ -525,7 +744,7 @@ class GemScraperService(BaseScraperService):
                     "emd_amount": None,
                     "link": link,
                     "pdf_url": None,
-                    "description": clip_text(text, 2000),
+                    "description": clip_text(description, 2000),
                     "eligibility": None,
                     "contact_info": "Refer bid document on GeM portal",
                     "ai_summary": analysis["ai_summary"],
@@ -546,36 +765,6 @@ class GemScraperService(BaseScraperService):
         parsed = self.parse_html_payload(html, search_term="homepage")
         return parsed[:limit]
 
-    def guess_title_from_text(self, text: str) -> str | None:
-        text = clean_text(text)
-
-        if not text:
-            return None
-
-        # Remove excessive labels but keep meaningful title.
-        bad_prefixes = [
-            "bid no",
-            "bid number",
-            "items",
-            "quantity",
-            "department",
-        ]
-
-        chunks = [chunk.strip(" :-|") for chunk in text.split("  ") if chunk.strip()]
-
-        for chunk in chunks:
-            lowered = chunk.lower()
-
-            if len(chunk) < 8:
-                continue
-
-            if any(lowered.startswith(prefix) for prefix in bad_prefixes):
-                continue
-
-            return chunk
-
-        return text[:500]
-
     def build_bid_link(self, record: dict[str, Any], bid_no: str | None) -> str:
         direct_url = first_present(
             record,
@@ -589,7 +778,7 @@ class GemScraperService(BaseScraperService):
         )
 
         if direct_url:
-            return urljoin(GEM_ALL_BIDS_URL, str(direct_url))
+            return urljoin(GEM_ALL_BIDS_URL, stringify_value(direct_url))
 
         return GEM_ALL_BIDS_URL
 
@@ -598,9 +787,11 @@ class GemScraperService(BaseScraperService):
         deduped: list[dict[str, Any]] = []
 
         for item in items:
-            key = clean_text(
-                f"{item.get('source')}|{item.get('source_tender_id')}|{item.get('title')}"
-            ).lower()
+            source = clean_text(str(item.get("source") or "gem")).lower()
+            source_id = clean_text(str(item.get("source_tender_id") or "")).lower()
+            title = clean_text(str(item.get("title") or "")).lower()
+
+            key = f"{source}|{source_id}|{title}"
 
             if key in seen:
                 continue
@@ -637,7 +828,9 @@ class GemScraperService(BaseScraperService):
                 & (Tender.source_tender_id == source_tender_id)
             )
 
-        if link:
+        # Do not use generic all-bids URL for dedupe.
+        # Otherwise every GeM row can overwrite the previous GeM row.
+        if link and link != GEM_ALL_BIDS_URL:
             conditions.append(
                 (Tender.source == item["source"])
                 & (Tender.link == link)
@@ -679,29 +872,63 @@ def first_present(record: dict[str, Any], keys: list[str]) -> Any:
     return None
 
 
+def stringify_value(value: Any) -> str:
+    if value is None:
+        return ""
+
+    if isinstance(value, str):
+        return value
+
+    if isinstance(value, (int, float)):
+        return str(value)
+
+    if isinstance(value, list):
+        return " ".join(stringify_value(item) for item in value)
+
+    if isinstance(value, dict):
+        return " ".join(stringify_value(item) for item in value.values())
+
+    return str(value)
+
+
 def stable_id(value: str) -> str:
     value = clean_text(value)
-    return f"gem-{abs(hash(value))}"
+    digest = hashlib.sha1(value.encode("utf-8")).hexdigest()[:16]
+    return f"gem-{digest}"
 
 
 def parse_money(value: Any) -> int | None:
     if value in [None, ""]:
         return None
 
-    text = str(value)
-    cleaned = "".join(ch for ch in text if ch.isdigit())
+    text = clean_text(stringify_value(value)).lower()
 
-    if not cleaned:
+    number_match = re.search(r"[\d,.]+", text)
+
+    if not number_match:
         return None
+
+    number_text = number_match.group(0).replace(",", "")
 
     try:
-        return int(cleaned)
+        number = float(number_text)
     except ValueError:
         return None
+
+    if "crore" in text or "cr" in text:
+        number *= 10_000_000
+    elif "lakh" in text or "lac" in text:
+        number *= 100_000
+
+    return int(number)
 
 
 def parse_gem_datetime(value: str | None) -> datetime | None:
     formats = [
+        "%Y-%m-%dT%H:%M:%SZ",
+        "%Y-%m-%dT%H:%M:%S.%fZ",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%d",
         "%d-%m-%Y %H:%M:%S",
         "%d/%m/%Y %H:%M:%S",
         "%d-%m-%Y %H:%M",
@@ -712,8 +939,6 @@ def parse_gem_datetime(value: str | None) -> datetime | None:
         "%d-%b-%Y",
         "%d-%m-%Y",
         "%d/%m/%Y",
-        "%Y-%m-%d %H:%M:%S",
-        "%Y-%m-%d",
     ]
 
     return parse_datetime_with_formats(value, formats)
@@ -721,24 +946,30 @@ def parse_gem_datetime(value: str | None) -> datetime | None:
 
 def extract_bid_number(text: str) -> str | None:
     text = clean_text(text)
-    upper = text.upper()
 
+    pattern = re.compile(r"GEM/\d{4}/[A-Z]/\d+", flags=re.IGNORECASE)
+    match = pattern.search(text)
+
+    if match:
+        return match.group(0).upper()
+
+    upper = text.upper()
     marker = "GEM/"
     index = upper.find(marker)
 
     if index == -1:
         return None
 
-    candidate = text[index : index + 80].split(" ")[0].strip(" ,;|")
-    return candidate or None
+    candidate = text[index: index + 80].split(" ")[0].strip(" ,;|")
+    return candidate.upper() if candidate else None
 
 
 def extract_deadline_text(text: str) -> str | None:
     text = clean_text(text)
 
     markers = [
-        "End Date",
         "Bid End Date",
+        "End Date",
         "Closing Date",
         "Due Date",
         "Last Date",
@@ -752,7 +983,165 @@ def extract_deadline_text(text: str) -> str | None:
         if index == -1:
             continue
 
-        snippet = text[index : index + 120]
+        snippet = text[index: index + 120]
         return snippet.replace(marker, "").strip(" :-|")
 
     return None
+
+
+def is_gem_noise_text(text: str | None) -> bool:
+    if not text:
+        return True
+
+    lowered = clean_text(text).lower()
+
+    noise_phrases = [
+        "bid listing advance search",
+        "products services content forward auction",
+        "ongoing auctions fa buyer",
+        "bid ongoing bids bid/ra status",
+        "bid/ra status",
+        "advance search",
+        "search bid",
+        "sort by",
+        "showing results",
+        "login",
+        "captcha",
+        "terms and conditions",
+        "privacy policy",
+        "site map",
+        "skip to main content",
+    ]
+
+    return any(phrase in lowered for phrase in noise_phrases)
+
+
+def extract_labeled_value(text: str, labels: list[str]) -> str | None:
+    text = clean_text(text)
+
+    if not text:
+        return None
+
+    boundary_labels = [
+        "Bid No",
+        "Bid Number",
+        "Items",
+        "Item",
+        "Item Category",
+        "Bid Title",
+        "Title",
+        "Quantity",
+        "Department Name",
+        "Department",
+        "Organisation Name",
+        "Organization Name",
+        "Organisation",
+        "Organization",
+        "Ministry",
+        "Buyer",
+        "Start Date",
+        "Bid Start Date",
+        "End Date",
+        "Bid End Date",
+        "Closing Date",
+        "Due Date",
+        "Location",
+        "State",
+        "Delivery Location",
+        "Consignee Location",
+        "EMD",
+        "Estimated Value",
+        "Bid Value",
+    ]
+
+    for label in labels:
+        pattern = re.compile(
+            rf"{re.escape(label)}\s*[:\-]?\s*(.+)",
+            flags=re.IGNORECASE,
+        )
+
+        match = pattern.search(text)
+
+        if not match:
+            continue
+
+        value = match.group(1).strip(" :-|")
+
+        for boundary in boundary_labels:
+            if boundary.lower() == label.lower():
+                continue
+
+            boundary_index = value.lower().find(boundary.lower())
+
+            if boundary_index > 0:
+                value = value[:boundary_index].strip(" :-|")
+                break
+
+        value = clean_text(value)
+
+        if value and len(value) >= 2 and not is_gem_noise_text(value):
+            return clip_text(value, 500)
+
+    return None
+
+
+def extract_gem_title(text: str) -> str | None:
+    text = clean_text(text)
+
+    if not text:
+        return None
+
+    title = extract_labeled_value(
+        text,
+        [
+            "Bid Title",
+            "Item Category",
+            "Items",
+            "Item",
+            "Title",
+        ],
+    )
+
+    if title and not is_gem_noise_text(title):
+        return clip_text(title, 500)
+
+    bid_no = extract_bid_number(text)
+    cleaned = text
+
+    if bid_no:
+        cleaned = cleaned.replace(bid_no, " ")
+
+    cleaned = re.sub(r"Bid\s*No\.?\s*[:\-]?", " ", cleaned, flags=re.IGNORECASE)
+    cleaned = clean_text(cleaned)
+
+    for boundary in [
+        "Department Name",
+        "Organisation Name",
+        "Organization Name",
+        "Organisation",
+        "Organization",
+        "Ministry",
+        "Buyer",
+        "Quantity",
+        "Bid Start Date",
+        "Bid End Date",
+        "Start Date",
+        "End Date",
+        "Location",
+        "State",
+        "EMD",
+        "Estimated Value",
+    ]:
+        index = cleaned.lower().find(boundary.lower())
+
+        if index > 15:
+            cleaned = cleaned[:index].strip(" :-|")
+            break
+
+    if len(cleaned) < 8:
+        return None
+
+    if is_gem_noise_text(cleaned):
+        return None
+
+    return clip_text(cleaned, 500)
